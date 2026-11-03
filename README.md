@@ -205,5 +205,5 @@ logger:
 - [UZG-01 documentation](https://uzg.zig-star.com/)
 - [XZG documentation](https://xzg.xyzroe.cc/)
 
-This repository is licensed under the [Apache License 2.0](LICENSE). XZG and
+This repository is licensed under the [MIT License](LICENSE). XZG and
 other referenced projects remain under their respective licenses.
