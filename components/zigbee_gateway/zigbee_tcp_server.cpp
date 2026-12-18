@@ -5,7 +5,6 @@
 #include <cstring>
 #include <utility>
 
-#include "esphome/components/network/util.h"
 #include "esphome/core/application.h"
 #include "esphome/core/log.h"
 
@@ -19,8 +18,6 @@ static const char *const TCP_TAG = "zigbee_gateway.tcp";
 bool ZigbeeTcpServer::start() {
   if (this->started_)
     return true;
-  if (!network::is_connected())
-    return false;
 
   const uint32_t now = millis();
   if (this->last_start_attempt_ms_ != 0 && now - this->last_start_attempt_ms_ < 5000)

@@ -13,6 +13,13 @@
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/uart/uart.h"
 #include "esphome/core/preferences.h"
+#ifdef USE_ZIGBEE_GATEWAY_ETHERNET_LISTENER
+#include "esphome/components/ethernet/ethernet_component.h"
+#endif
+#ifdef USE_ZIGBEE_GATEWAY_MDNS
+#include "esphome/components/mdns/mdns_component.h"
+#include "zigbee_discovery.h"
+#endif
 
 #include "protocol.h"
 #include "zigbee_firmware_manager.h"
@@ -26,8 +33,18 @@
 namespace esphome {
 namespace zigbee_gateway {
 
-class ZigbeeGatewayComponent : public Component, public uart::UARTDevice {
+class ZigbeeGatewayComponent : public Component, public uart::UARTDevice
+#ifdef USE_ZIGBEE_GATEWAY_ETHERNET_LISTENER
+                             , public ethernet::EthernetConnectStateListener
+#endif
+{
  public:
+#ifdef USE_ZIGBEE_GATEWAY_ETHERNET_LISTENER
+  void on_ethernet_connect_state(bool connected) override;
+#endif
+#ifdef USE_ZIGBEE_GATEWAY_MDNS
+  void set_mdns(mdns::MDNSComponent *discovery) { this->mdns_ = discovery; }
+#endif
   void set_reset_pin(GPIOPin *pin) { this->reset_pin_ = pin; }
   void set_bsl_pin(GPIOPin *pin) { this->bsl_pin_ = pin; }
   void set_mode_pin(GPIOPin *pin) { this->mode_pin_ = pin; }
@@ -312,6 +329,14 @@ class ZigbeeGatewayComponent : public Component, public uart::UARTDevice {
   ZigbeeSerialInterface serial_{};
   ZigbeeTcpServer tcp_server_{};
   ZigbeeUsbBridge usb_bridge_{};
+  bool network_connected_{false};
+#ifdef USE_ZIGBEE_GATEWAY_MDNS
+  void update_discovery_() {
+    this->discovery_.update(this->mdns_, this->network_connected_, this->tcp_server_.is_started(), millis());
+  }
+  mdns::MDNSComponent *mdns_{nullptr};
+  ZigbeeDiscovery discovery_{};
+#endif
 
 #ifdef USE_UART_DEBUGGER
   ZnpSnifferState tx_sniffer_{};
@@ -320,6 +345,13 @@ class ZigbeeGatewayComponent : public Component, public uart::UARTDevice {
   size_t pending_znp_observation_count_{0};
 #endif
 };
+
+#ifdef USE_LOGGER_BOOT_LOG_BUFFER
+class ReplayBootLogsButton : public button::Button {
+ protected:
+  void press_action() override;
+};
+#endif
 
 class RadioRestartButton : public button::Button, public Parented<ZigbeeGatewayComponent> {
  protected:

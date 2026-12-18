@@ -11,6 +11,10 @@
 
 #include "esphome/core/application.h"
 #include "esphome/core/log.h"
+#include "esphome/components/network/util.h"
+#ifdef USE_LOGGER_BOOT_LOG_BUFFER
+#include "esphome/components/logger/logger.h"
+#endif
 
 #if defined(USE_WEBSERVER) && defined(USE_NETWORK)
 #include "esphome/components/web_server_base/web_server_base.h"
@@ -136,8 +140,24 @@ class GatewayCommandHandler : public web_server_idf::AsyncWebHandler {
 };
 #endif
 
+#ifdef USE_LOGGER_BOOT_LOG_BUFFER
+void ReplayBootLogsButton::press_action() {
+  if (logger::global_logger != nullptr)
+    logger::global_logger->replay_boot_logs();
+}
+#endif
+
+#ifdef USE_ZIGBEE_GATEWAY_ETHERNET_LISTENER
+void ZigbeeGatewayComponent::on_ethernet_connect_state(bool connected) {
+  this->network_connected_ = connected;
+  if (connected && this->firmware_manager_ != nullptr)
+    this->firmware_manager_->on_network_connected();
+}
+#endif
+
 void ZigbeeGatewayComponent::setup() {
   ESP_LOGCONFIG(TAG, "Setting up Zigbee Gateway...");
+  this->network_connected_ = network::is_connected();
 
   this->serial_.set_uart(this->parent_);
   this->normal_radio_baud_rate_ = this->parent_->get_baud_rate();
@@ -184,6 +204,9 @@ void ZigbeeGatewayComponent::setup() {
 }
 
 void ZigbeeGatewayComponent::loop() {
+#ifndef USE_ZIGBEE_GATEWAY_ETHERNET_LISTENER
+  this->network_connected_ = network::is_connected();
+#endif
   this->register_web_handlers_();
   if (this->requested_transport_mode_ != this->transport_mode_ &&
       !this->operation_active_ && !this->async_reset_active_)
@@ -192,12 +215,15 @@ void ZigbeeGatewayComponent::loop() {
   if (this->local_firmware_update_active_) {
     // The local writer owns the radio UART until verification and reset finish.
   } else if (this->transport_mode_ == ZigbeeTransportMode::TCP) {
-    if (!this->tcp_server_.is_started())
+    if (this->network_connected_ && !this->tcp_server_.is_started())
       this->tcp_server_.start();
     this->tcp_server_.loop();
   } else if (this->transport_mode_ == ZigbeeTransportMode::USB_BRIDGED) {
     this->usb_bridge_.loop();
   }
+#ifdef USE_ZIGBEE_GATEWAY_MDNS
+  this->update_discovery_();
+#endif
 #ifdef USE_UART_DEBUGGER
   // UART debug callbacks execute synchronously inside reads/writes. Apply HA
   // publications and preference writes only after the active stream pump
@@ -898,6 +924,9 @@ bool ZigbeeGatewayComponent::begin_local_firmware_update() {
     if (this->tcp_server_.has_any_client())
       ESP_LOGI(TAG, "Closing the active TCP transport for the local firmware update.");
     this->tcp_server_.shutdown();
+#ifdef USE_ZIGBEE_GATEWAY_MDNS
+    this->update_discovery_();
+#endif
   } else if (this->transport_mode_ == ZigbeeTransportMode::USB_BRIDGED) {
     ESP_LOGI(TAG, "Stopping the USB bridge for the local firmware update.");
     this->usb_bridge_.stop();

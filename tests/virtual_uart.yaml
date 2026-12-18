@@ -1,0 +1,25 @@
+# Host integration test only. No ESP32, physical UART or radio is accessed.
+esphome:
+  name: yzg-virtual-uart
+  min_version: 2026.12.0
+  includes:
+    - ../components/zigbee_gateway/zigbee_serial_owner.h
+    - ../components/zigbee_gateway/zigbee_serial.h
+    - ../components/zigbee_gateway/zigbee_bsl_frame.h
+    - ../components/zigbee_gateway/zigbee_znp_observer.h
+    - ../components/zigbee_gateway/protocol.h
+    - virtual_radio.h
+  on_boot:
+    priority: -100
+    then:
+      - lambda: virtual_radio::run(*id(radio));
+
+host:
+logger:
+  level: DEBUG
+
+virtual_uart:
+  id: radio
+  baud_rate: 115200
+  on_tx:
+    - lambda: virtual_radio::respond(*id(radio), data);

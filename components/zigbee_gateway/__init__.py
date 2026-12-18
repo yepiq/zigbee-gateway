@@ -4,15 +4,33 @@ from esphome.components import (
     binary_sensor,
     button,
     esp32,
+    ethernet,
+    logger,
+    mdns,
     select,
     sensor,
+    socket,
     text_sensor,
     uart,
 )
 import esphome.config_validation as cv
 from esphome.const import (
+    CONF_BAUD_RATE,
+    CONF_DEBUG,
+    CONF_DUMMY_RECEIVER,
+    CONF_ETHERNET,
+    CONF_HARDWARE_UART,
     CONF_ID,
+    CONF_LOGGER,
+    CONF_MDNS,
+    CONF_OTA,
+    CONF_PORT,
+    CONF_PROTOCOL,
     CONF_RESET_PIN,
+    CONF_SERVICE,
+    CONF_SERVICES,
+    CONF_UART_ID,
+    CONF_WIFI,
     DEVICE_CLASS_CONNECTIVITY,
     DEVICE_CLASS_DATA_SIZE,
     DEVICE_CLASS_PROBLEM,
@@ -26,10 +44,15 @@ from esphome.const import (
     UNIT_BYTES,
     UNIT_DECIBEL_MILLIWATT,
     UNIT_PERCENT,
+    __version__,
 )
 from esphome.core import CORE
+import esphome.final_validate as fv
 
 CODEOWNERS = ["@yepiq"]
+DOMAIN = "zigbee_gateway"
+ESPHOME_VERSION = cv.Version.parse(__version__)
+HAS_BOOT_LOGS = hasattr(logger, "CONF_BOOT_LOG_BUFFER_SIZE")
 DEPENDENCIES = ["network", "uart"]
 AUTO_LOAD = [
     "binary_sensor",
@@ -81,6 +104,7 @@ CONF_RESTART = "restart"
 CONF_ENTER_BSL = "enter_bsl"
 CONF_ROUTER_FACTORY_RESET = "router_factory_reset"
 CONF_REFRESH_METADATA = "refresh_metadata"
+CONF_REPLAY_BOOT_LOGS = "replay_boot_logs"
 
 CONF_FIRMWARE_UPDATE = "firmware_update"
 CONF_MANIFEST_URL = "manifest_url"
@@ -121,6 +145,7 @@ RadioMetadataRefreshButton = zigbee_gateway_ns.class_(
     button.Button,
     cg.Parented.template(ZigbeeGatewayComponent),
 )
+ReplayBootLogsButton = zigbee_gateway_ns.class_("ReplayBootLogsButton", button.Button)
 ZigbeeTransportSelect = zigbee_gateway_ns.class_(
     "ZigbeeTransportSelect",
     select.Select,
@@ -217,6 +242,17 @@ FIRMWARE_UPDATE_SCHEMA = cv.Schema(
         ),
     }
 ).extend(cv.COMPONENT_SCHEMA)
+
+
+def _configure_features(config):
+    # Older releases must never see the new logger settings or a dangling button.
+    if not HAS_BOOT_LOGS:
+        config.pop(CONF_REPLAY_BOOT_LOGS, None)
+    if CONF_FIRMWARE_UPDATE in config:
+        # Catalog, freshness probe and image download are mutually exclusive.
+        socket.consume_sockets(1, "zigbee_https")(config)
+    return config
+
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
@@ -365,19 +401,113 @@ CONFIG_SCHEMA = cv.All(
                 device_class=DEVICE_CLASS_UPDATE,
                 entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
             ),
+            cv.Optional(CONF_REPLAY_BOOT_LOGS): button.button_schema(
+                ReplayBootLogsButton,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+                icon="mdi:text-box-search",
+            ),
             cv.Optional(CONF_FIRMWARE_UPDATE): FIRMWARE_UPDATE_SCHEMA,
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
     .extend(uart.UART_DEVICE_SCHEMA),
     cv.only_on_esp32,
+    socket.consume_sockets(1, DOMAIN, socket.SocketType.TCP_LISTEN),
+    # Active, pending or parked, and one accept slot to reject excess clients.
+    socket.consume_sockets(3, DOMAIN),
+    _configure_features,
 )
+
+
+def _references_uart(node, bus):
+    """Compatibility for releases before uart.claim_exclusive()."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in (CONF_UART_ID, CONF_USB_UART_ID):
+                if bus in map(str, value if isinstance(value, list) else [value]):
+                    return True
+            elif _references_uart(value, bus):
+                return True
+    elif isinstance(node, list):
+        return any(_references_uart(item, bus) for item in node)
+    return False
+
+
+def _validate_legacy_uarts(config, full_config):
+    def reject_dummy_receiver(hub):
+        if hub.get(CONF_DEBUG, {}).get(CONF_DUMMY_RECEIVER):
+            raise cv.Invalid(
+                "dummy_receiver would consume gateway UART data",
+                [CONF_DEBUG, CONF_DUMMY_RECEIVER],
+            )
+        return hub
+
+    if str(config[CONF_UART_ID]) == str(config[CONF_USB_UART_ID]):
+        raise cv.Invalid("The radio and USB require separate UARTs", [CONF_USB_UART_ID])
+    for key in (CONF_UART_ID, CONF_USB_UART_ID):
+        bus = config[key]
+        fv.id_declaration_match_schema(reject_dummy_receiver)(bus)
+        for domain, subtree in full_config.items():
+            if domain != DOMAIN and _references_uart(subtree, str(bus)):
+                raise cv.Invalid(
+                    f"Gateway UART '{bus}' is also used by '{domain}'", [key]
+                )
+
+
+def _final_validate(config):
+    full_config = fv.full_config.get()
+    if hasattr(uart, "claim_exclusive"):
+        uart.claim_exclusive(config, DOMAIN)
+        uart.claim_exclusive(config, DOMAIN, CONF_USB_UART_ID)
+    else:
+        _validate_legacy_uarts(config, full_config)
+
+    log = full_config.get(CONF_LOGGER)
+    if log and log[CONF_BAUD_RATE] and log.get(CONF_HARDWARE_UART) == "UART0":
+        raise cv.Invalid("USB Bridged needs UART0. Set logger.baud_rate to 0.")
+    if CONF_REPLAY_BOOT_LOGS in config:
+        if log is None:
+            raise cv.Invalid("replay_boot_logs requires logger", [CONF_REPLAY_BOOT_LOGS])
+        # Preserve a configured buffer and the logger's validated severity (default WARN).
+        if not log[logger.CONF_BOOT_LOG_BUFFER_SIZE]:
+            log[logger.CONF_BOOT_LOG_BUFFER_SIZE] = 2048
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
 
 
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     await uart.register_uart_device(var, config)
+
+    if CONF_REPLAY_BOOT_LOGS in config:
+        await button.new_button(config[CONF_REPLAY_BOOT_LOGS])
+
+    # A mixed Wi-Fi/Ethernet device must follow overall network availability.
+    if (
+        CONF_ETHERNET in CORE.config
+        and CONF_WIFI not in CORE.config
+        and hasattr(ethernet, "register_connect_state_listener")
+    ):
+        cg.add_define("USE_ZIGBEE_GATEWAY_ETHERNET_LISTENER")
+        await ethernet.register_connect_state_listener(var)
+
+    discovery = CORE.config.get(CONF_MDNS, {})
+    gateway_service = any(
+        service[CONF_SERVICE] == "_uzg-01"
+        and service[CONF_PROTOCOL] == "_tcp"
+        and service[CONF_PORT] == config[CONF_TCP_PORT]
+        for service in discovery.get(CONF_SERVICES, [])
+    )
+    if (
+        gateway_service
+        and hasattr(mdns, "request_service_enable_disable")
+        and mdns.request_service_enable_disable()
+    ):
+        cg.add_define("USE_ZIGBEE_GATEWAY_MDNS")
+        cg.add(var.set_mdns(await cg.get_variable(discovery[CONF_ID])))
 
     cg.add(var.set_reset_pin(await cg.gpio_pin_expression(config[CONF_RESET_PIN])))
     cg.add(var.set_bsl_pin(await cg.gpio_pin_expression(config[CONF_BSL_PIN])))
@@ -478,6 +608,8 @@ async def to_code(config):
 
     if CONF_FIRMWARE_UPDATE in config:
         firmware_config = config[CONF_FIRMWARE_UPDATE]
+        if CONF_OTA in CORE.config and ESPHOME_VERSION >= cv.Version(2026, 11, 0):
+            cg.add_define("USE_ZIGBEE_GATEWAY_OTA_LOCK")
         if CORE.using_arduino:
             raise cv.Invalid("firmware_update requires the ESP-IDF framework")
 

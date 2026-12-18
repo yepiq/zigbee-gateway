@@ -47,8 +47,10 @@ maintenance window and a recovery method.
 - `TCP-01` through `TCP-06` and `CACHE-07`: exercise a real Zigbee2MQTT owner,
   including reconnects, pending sockets, refresh refusal, ordinary traffic, and
   the long-running stability check.
-- `TCP-07`: repeat the control-plane socket-pressure case after adjusting the
-  available socket budget.
+- `TCP-07`: repeat the control-plane socket-pressure case with the new
+  socket reservations.
+- `BAS-07`, `FW-13`, and `HW-04`: check boot log replay, update exclusion
+  and transport-dependent discovery.
 - `OBS-05`: capture the Router UART during joining and Zigbee2MQTT interview to
   determine whether the installed Router firmware exposes a passive exchange
   that can confirm network state and its Basic-cluster firmware identifier.
@@ -118,8 +120,17 @@ maintenance window and a recovery method.
   and returned in about four seconds. Ethernet, web server, native API, catalog,
   staged Router `20250403`, TCP idle state, CC2652P7 identity, Router role, and
   the cached channel/PAN/parent network snapshot all restored. Startup logs did
-  not show an intrusive BSL probe or radio reset. Repeat while observing a real
-  Zigbee2MQTT session to verify its reconnect and Router liveness.
+  not show an intrusive BSL probe or radio reset.
+- On 2026-12-18, two UZG-01 gateways with active Bluetooth proxy upgraded
+  from ESPHome 2026.10.2 to 2026.12.1 (ESP-IDF 6.1.1) using the local
+  changes on top of `4dca4f1`. Both images still reported YZG `2.5b`.
+  The Router retained TI `20250403` and the Coordinator retained TI
+  `20250321`. Both passed the 60-second boot check, kept TCP selected
+  and retained their radio addresses and PAN. After Ethernet recovery,
+  Zigbee2MQTT reconnected automatically and returned to healthy. The
+  Coordinator reported one normal session and observed network state.
+  The Router reported cached network state, so live mesh traffic from
+  that radio still needs independent verification.
 
 ### BAS-05 — USB-mode boot does not probe an uncached radio
 
@@ -150,6 +161,24 @@ maintenance window and a recovery method.
   RJ45 LED blinked with network traffic, and the green RJ45 LED remained dark.
   This establishes an intermittent warm-restart issue, not a persistent link
   failure or a Zigbee failure.
+- On 2026-12-18 the Router returned promptly. The Coordinator accepted OTA
+  at 23:48:39 EET but its API was still unreachable after 90 seconds.
+  A manual PoE cycle was requested. The API was reachable at 23:50:56
+  with the new firmware. Automatic Ethernet recovery remains unverified.
+
+### BAS-07 — Replay early warnings over the network
+
+- Status: `PARTIAL PASS`
+- Procedure: Boot with a temporarily unreachable catalog or a delayed
+  Ethernet connection. Once connected, open network logs and press
+  **Replay Boot Logs**. Repeat while watching the USB Bridged serial stream.
+- Expected: On November and December builds, the logger replays retained
+  warnings and errors with their boot timestamps and reports any dropped
+  lines. UART0 carries no logger output. October omits the button.
+- On 2026-12-18 both 2026.12.1 builds replayed timestamped Ethernet
+  warnings over the native API. The Router used 146 bytes and the
+  Coordinator used 256 bytes of the 2 KiB buffer. Neither dropped a line.
+  USB Bridged output and the November build still need physical checks.
 
 ## Chip and storage geometry
 
@@ -621,8 +650,9 @@ category.
   `httpd_accept_conn: error in accept (23)`, and the third-client rejection path
   could not be exercised reliably. After removing the additional log client,
   the production-footprint TCP test completed normally, including rejection and
-  timeout counters. Review the socket budget and repeat before closing this
-  test.
+  timeout counters. The December 18 builds reserve 18 sockets on 2026.10.0
+  and 20 on 2026.11.3 and 2026.12.1. Repeat with an HTTPS catalog request
+  in flight and record accept errors, free heap and the rejection counter.
 
 ## USB serial transports
 
@@ -1285,6 +1315,18 @@ category.
   accepted without a GPIO fallback; TCP reopened and the Router automatically
   rejoined the already-open Zigbee network.
 
+### FW-13 — ESP32 OTA and built-in radio installer exclusion
+
+- Status: `NOT RUN`
+- Procedure: On ESPHome 2026.11 or later, use a recoverable bench radio
+  and a backed-up configuration. Try ESP32 OTA during staging, radio
+  writing and reset recovery. Reverse the order with host OTA active.
+  Repeat after a rejected image and a simulated BSL failure.
+- Expected: Only one updater can write at a time. A blocked request cannot
+  erase flash, reset the radio or reboot the host. A failed install releases
+  the lock after cleanup, including any RESET_N fallback and UART restoration.
+  A subsequent OTA or radio install can start.
+
 ## Physical controls, discovery, and LEDs
 
 ### HW-01 — Zigbee serial transport and red LED
@@ -1320,14 +1362,22 @@ category.
 
 ### HW-04 — mDNS discovery
 
-- Status: `PASS`
-- Procedure: Discover the `_uzg-01._tcp` service and connect using the advertised
-  address/port.
-- Expected: Port, radio type, and baud-rate metadata match the active server.
+- Status: `PARTIAL PASS`
+- Procedure: Browse `_uzg-01._tcp` and `_esphomelib._tcp` during boot in
+  each saved mode, transport changes, Ethernet disconnect/reconnect, and a
+  local radio install. Check fresh announcements and withdrawals on the wire
+  to distinguish them from cached results. Connect to the advertised port.
+- Expected: Once mDNS is ready, Zigbee discovery follows the listening TCP
+  port. USB modes and local radio ownership withdraw the Zigbee record.
+  ESPHome management discovery remains available on the connected network.
+  Port, radio type, and baud-rate metadata match the active server.
 - Evidence: On 2026-08-01, mDNS discovered `yzg._uzg-01._tcp.local` at
   `yzg.local:6638` with `radio_type=znp`, `baud_rate=115200`,
   `data_flow_control=software`, name `UZG-01`, and version `1.0`, matching the
   active server configuration.
+- On 2026-12-18 both upgraded gateways advertised the same Zigbee service
+  metadata on port 6638 and ESPHome 2026.12.1 on port 6053 in TCP mode.
+  Withdrawal and re-registration during mode changes remain untested.
 
 ### HW-05 — Router factory reset and recommissioning
 

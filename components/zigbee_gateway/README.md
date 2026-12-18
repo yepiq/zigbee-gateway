@@ -95,6 +95,7 @@ Each optional parameter exposes one control:
 | `enter_bsl` | Button | Prepare the TI radio for a firmware update |
 | `router_factory_reset` | Button | Clear a compatible router's network association and start pairing |
 | `refresh_metadata` | Button | Run local Zigbee identification |
+| `replay_boot_logs` | Diagnostic button | Replay retained boot warnings to connected log viewers on ESPHome 2026.11 and later |
 
 `refresh_metadata` is intrusive. It runs only in TCP mode with no connected
 socket and is rejected in both USB modes.
@@ -143,6 +144,134 @@ partition in the ESP32 flash. Its entities are independently optional.
 | `firmware_update_progress` | Sensor | Combined download and radio-update progress |
 | `firmware_catalog_check_failed` | Binary sensor | Whether the most recent catalog check failed |
 
+## ESPHome 2026.11 and 2026.12
+
+Reviewed on 2026-12-18 against the [November releases](https://esphome.io/blog/2026/11/18/esphome-2026-11/)
+and [December releases](https://esphome.io/blog/2026/12/16/esphome-2026-12/).
+Use 2026.12.1 for the next bench run. For installations staying on November,
+use 2026.11.3, which includes the [Device Builder security fix](https://esphome.io/blog/2026/12/11/critical-security-update-in-esphome-2026-11-3/).
+That advisory concerns the build environment. Firmware already running on the
+gateway is unaffected.
+
+### Compatibility and measured builds
+
+December changed the default framework to ESP-IDF 6.1.1. The original YAML
+validated, but compilation failed on `mbedtls/sha256.h`. The
+[streaming hash helper](zigbee_sha256.h) now selects the API from the installed
+ESP-IDF major version. Both HTTPS download and independent flash readback
+check each operation for failure. ESP-IDF 6 uses [PSA Crypto](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/migration-guides/release-6.x/6.0/security.html#psa-crypto-migration)
+and checks the returned digest length. ESP-IDF 5 keeps the Mbed TLS API.
+
+Full local builds of [yzg.yaml](../../yzg.yaml) used each release's default
+framework. Sizes are bytes. DRAM and IRAM are linker figures.
+
+| ESPHome | ESP-IDF | OTA binary | DRAM | IRAM |
+| --- | --- | ---: | ---: | ---: |
+| 2026.10.0 | 5.5.6 | 740,288 | 47,913 | 35,251 |
+| 2026.11.3 | 5.5.6 | 743,296 | 50,025 | 35,251 |
+| 2026.12.1 | 6.1.1 | 752,544 | 50,460 | 35,499 |
+
+All three generated identical partition tables, including two 1,408 KiB OTA
+slots and the 768 KiB `zigbee_fw` partition at `0x340000`. The December image
+leaves 689,248 bytes in its OTA slot. Runtime heap and hardware behavior still
+need measurement.
+
+The [CI workflow](../../.github/workflows/ci.yml) builds the same YAML with
+the latest ESPHome image, 2026.11.3 and 2026.10.0. All use their default
+frameworks.
+
+Separate local host checks used the software libraries bundled with both
+frameworks. The helper matched SHA-256 vectors for empty input, `abc`, and
+one million `a` bytes. It rejected injected setup, update and finish errors
+and a short PSA digest, then succeeded on retry. These checks do not exercise
+ESP32 hardware acceleration or flash I/O.
+
+### Upgrade checks
+
+- **Home Assistant and saved settings.** Update HA to 2026.9.0 or newer first.
+  Older versions can recreate entities and lose dependent helpers after the
+  [entity key change](https://developers.esphome.io/blog/2026/11/27/entity-keys-hash-the-raw-name/).
+  The transport select uses `make_entity_preference<size_t>()` and should
+  migrate on upgrade. December also changes NVS storage for values up to
+  eight bytes. After rollback, verify the transport before connecting a
+  controller. The previous firmware may find a stale setting or default to TCP.
+  Radio metadata, catalog and exact target use larger records with explicit keys.
+- **Maintenance tools.** November applies browser origin checks to both
+  [custom handlers](zigbee_gateway.cpp) registered via `add_handler()`,
+  including `/cmdZigBSL` and `/cmdZigRST`. Same-origin calls and clients
+  without an Origin header pass this check. Test both supported tools and
+  allow only required browser origins. The internal blue LED is also hidden
+  from REST by default.
+- **Ethernet and USB.** The LAN8720 already uses `clk`. Keep IPv4 enabled
+  and `logger.baud_rate: 0`. The USB bridge reads UART0 directly and does
+  not use the [logger console](https://developers.esphome.io/blog/2026/11/29/console-readers-must-request-the-console/).
+  Repeat warm restarts and USB mode changes, including 115200 to 500000 baud
+  and back. The upstream Ethernet fixes alone do not establish PHY recovery.
+- **Radio updates.** The catalog and installer use ESP-IDF worker tasks.
+  November's asynchronous `http_request` actions and faster ESPHome host OTA
+  transfers leave this path unchanged. Check TLS, conditional HTTP 200/304,
+  scheduled refresh, dynamic selects after API reconnect, reuse of an existing
+  staged image and rejection of corrupt data before radio erase.
+
+### Version-aware configuration
+
+The [gateway schema](__init__.py) selects features while ESPHome validates
+the shared YAML and generates C++. No version substitution is required.
+
+| Feature | 2026.10.0 | 2026.11.3 | 2026.12.1 |
+| --- | --- | --- | --- |
+| Generated socket limit | 18 | 20 | 20 |
+| UART exclusivity | Gateway validation | Gateway validation | ESPHome `claim_exclusive` |
+| Built-in installer and ESP32 OTA | Schedule separately | Shared lock | Shared lock |
+| Replay Boot Logs | Omitted | 2 KiB WARN | 2 KiB WARN |
+| TCP discovery and catalog reconnect | Network polling | Network polling | Ethernet listener |
+| Virtual UART host test | Unavailable | Unavailable | Enabled in separate test YAML |
+
+- **Sockets.** ESPHome accounts for the TCP listener, two retained clients,
+  a transient socket for rejecting extra clients and, with `firmware_update`,
+  one outbound HTTPS request. Repeat [TCP-07](../../HARDWARE_TEST_PLAN.md#tcp-07--control-plane-socket-budget)
+  under load to check the previous accept error.
+- **UARTs.** Both buses must be distinct and exclusive. Validation rejects
+  competing UART devices and dummy receivers while allowing passive debug
+  taps. Keep serial logging disabled on UART0. The runtime owner still
+  controls all protocol and bridge access.
+- **Updates.** The built-in installer acquires the [OTA update lock](https://github.com/esphome/esphome/pull/20588)
+  before checking freshness or downloading. It holds the lock through radio
+  verification, reset and UART recovery, including after a worker failure.
+  External TCP and USB tools operate outside this lock.
+- **Boot logs.** Adding `zigbee_gateway.replay_boot_logs` enables
+  [manual replay](https://esphome.io/components/logger/#logger-replay_boot_logs-action)
+  where supported. The component uses the logger's validated severity and
+  preserves a custom positive buffer size. Remove the button to opt out of
+  the automatic buffer. Subscribe to network logs before pressing it.
+- **Discovery.** Once mDNS is ready, the gateway reconciles the configured
+  `_uzg-01._tcp` service with connectivity and the listener on `tcp_port`.
+  USB modes and local flashing close that listener. Management services
+  stay registered. The [Ethernet listener](https://github.com/esphome/esphome/pull/22928)
+  also resumes a pending catalog refresh on reconnect.
+- **Tests.** Run `python3 tests/esphome_config_test.py` from the repository
+  root to check the installed version and package overrides. On 2026.12.1,
+  run `esphome compile tests/virtual_uart.yaml` followed by
+  `tests/.esphome/build/yzg-virtual-uart/.pioenvs/yzg-virtual-uart/program`.
+  This [virtual UART](https://esphome.io/components/virtual_uart/) feeds
+  the production serial interface corrupt and valid SYS_VERSION responses,
+  a ROM sync ACK, an erase NAK and a reset ACK. Pin timing, baud changes
+  and physical bypass require hardware.
+
+Two smaller API changes could simplify future work. December's
+[`ESPPreferenceObject::sync()`](https://github.com/esphome/esphome/pull/22389)
+can commit one cache record without flushing unrelated preferences. Check
+write ordering when updating multiple records. The new
+[`on_client_synced` trigger](https://esphome.io/components/api/#on_client_synced-trigger)
+can signal when HA has received initial states. Keep the existing catalog
+startup gate and reconnect on changed select options because the trigger
+fires after entity discovery.
+
+See the [hardware test plan](../../HARDWARE_TEST_PLAN.md), especially BAS-04
+through BAS-07, USB-05/06, CATALOG-01/02, STAGE-09, FW-07/13 and HW-04.
+Full change lists are available for [November](https://esphome.io/changelog/2026.11.0/)
+and [December](https://esphome.io/changelog/2026.12.0/).
+
 ## ESPHome 2026.10 improvement backlog
 
 Reviewed on 2026-10-23 against ESPHome 2026.10.0 and the current UZG-01
@@ -152,13 +281,9 @@ Performance gains remain unmeasured. `esphome config yzg.yaml` passed with
 
 ### Priority component changes
 
-1. **Make mDNS discovery follow TCP availability.** Use the new ESP32 runtime
-   service enable/disable API to advertise `_uzg-01._tcp` only while the Zigbee
-   TCP listener is available. The current YAML advertises it in USB modes too.
-   Request support through `mdns.request_service_enable_disable()` during code
-   generation, then use `MDNSComponent::set_service_enabled()` once mDNS is
-   ready. Verify discovery after boot in each transport, mode changes, and
-   Ethernet reconnection; keep ESPHome management discovery available.
+1. **Transport-aware mDNS (implemented).** The gateway requests runtime
+   service control through `mdns.request_service_enable_disable()` and uses
+   `MDNSComponent::set_service_enabled()` once mDNS is ready. Repeat HW-04.
 2. **Use the ESP-IDF UART input-flush helper.** Evaluate replacing byte-by-byte
    discard loops in `ZigbeeSerialInterface::drain()` and
    `ZigbeeUartStreamEndpoint::drain()` with `IDFUARTComponent::flush_input()`.

@@ -7,6 +7,11 @@
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/core/component.h"
 #include "esphome/core/preferences.h"
+#include "zigbee_sha256.h"
+
+#ifdef USE_ZIGBEE_GATEWAY_OTA_LOCK
+#include "esphome/components/ota/ota_backend.h"
+#endif
 
 #ifdef USE_API
 #include "esphome/components/api/api_server.h"
@@ -23,7 +28,6 @@
 #include <esp_partition.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <mbedtls/sha256.h>
 
 namespace esphome::zigbee_gateway {
 
@@ -185,6 +189,7 @@ class ZigbeeFirmwareManager : public Component {
     WRITING,
     VERIFYING,
     RESTARTING,
+    RECOVERING,
     COMPLETE,
     FAILED,
   };
@@ -279,6 +284,7 @@ class ZigbeeFirmwareManager : public Component {
   void begin_flash_stage_(FlashState state, const char *status);
   void fail_firmware_update_(const std::string &reason);
   void finish_firmware_update_();
+  void end_firmware_update_(FlashState state);
   void publish_flash_progress_(uint8_t progress);
   void update_download_progress_();
   bool write_staging_header_();
@@ -302,6 +308,9 @@ class ZigbeeFirmwareManager : public Component {
   static void set_select_options_(select::Select *target, const std::vector<std::string> &options);
 
   std::string manifest_url_;
+#ifdef USE_ZIGBEE_GATEWAY_OTA_LOCK
+  ota::UpdateLock update_lock_;
+#endif
   ZigbeeGatewayComponent *gateway_{nullptr};
   ZigbeeSerialInterface *radio_flash_serial_{nullptr};
   std::string chip_;
@@ -354,9 +363,8 @@ class ZigbeeFirmwareManager : public Component {
   std::atomic<bool> firmware_probe_running_{false};
   std::atomic<bool> firmware_probe_done_{false};
   FirmwareDownloadResult firmware_download_result_{};
-  mbedtls_sha256_context firmware_download_sha_context_{};
-  mbedtls_sha256_context staged_image_sha_context_{};
-  bool staged_image_sha_active_{false};
+  FirmwareSha256 firmware_download_sha_{};
+  FirmwareSha256 staged_image_sha_{};
   uint32_t staged_image_crc_{0xFFFFFFFFUL};
   std::atomic<bool> firmware_download_running_{false};
   std::atomic<bool> firmware_download_done_{false};

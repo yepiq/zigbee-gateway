@@ -14,6 +14,13 @@ YZG in production.
 
 ## Install
 
+Before installing a build made with ESPHome 2026.12 or later, upgrade Home
+Assistant to **2026.9.0 or newer** to preserve entity registrations and helpers.
+After a downgrade to ESPHome 2026.11 or earlier, check **Zigbee Serial
+Transport** before reconnecting a controller. The previous firmware may
+restore an older selection or default to TCP. See the
+[December upgrade notes](https://esphome.io/blog/2026/12/16/esphome-2026-12/#breaking-changes).
+
 ### ESPHome Device Builder
 
 Create a device configuration in ESPHome Device Builder and use YZG as a remote
@@ -63,7 +70,8 @@ YZG provides three mutually exclusive ways to connect Zigbee2MQTT:
 
 Select the mode with **Zigbee Serial Transport** in Home Assistant or the YZG
 web interface. The button on the gateway cycles through the same choices.
-Selecting either USB mode closes the Zigbee TCP port.
+Selecting either USB mode closes the Zigbee TCP port and withdraws its
+`_uzg-01._tcp` advertisement. ESPHome management discovery stays available.
 
 ### TCP
 
@@ -106,6 +114,7 @@ YZG exposes these controls in Home Assistant and its web interface:
 | **Zigbee BSL Mode** | Prepares the TI radio for a firmware update |
 | **Factory Reset Zigbee Router** | Clears a compatible router's network association and starts pairing |
 | **Refresh Zigbee Information** | Updates the displayed radio and Zigbee network information |
+| **Replay Boot Logs** | Replays early warnings and errors to connected log viewers on ESPHome 2026.11 and later |
 | **Target Firmware Role** | Chooses coordinator or router firmware |
 | **Target Firmware Version** | Chooses a compatible build from the current online catalog |
 | **Refresh Firmware Catalog** | Checks the catalog immediately instead of waiting for the scheduled check |
@@ -114,6 +123,10 @@ YZG exposes these controls in Home Assistant and its web interface:
 
 Refreshing Zigbee information temporarily uses the radio connection. YZG allows
 it only in TCP mode while Zigbee2MQTT is disconnected.
+
+To investigate startup issues, open ESPHome's network logs before pressing
+**Replay Boot Logs**. The gateway keeps up to 2 KiB in RAM for the current
+boot. UART0 remains available for USB Bridged.
 
 YZG reports:
 
@@ -144,6 +157,11 @@ require commissioning again.
 
 YZG also supports ZigStarGW-MT and XZG-MT-style external firmware-update tools
 over TCP and USB.
+
+On ESPHome 2026.11 and later, **Install Zigbee Firmware** and ESP32 OTA share
+an update lock. Wait for the current operation to finish before retrying.
+On October builds and when using external flashing tools, keep ESP32 OTA
+and radio updates separate manually.
 
 When updating over TCP, Zigbee2MQTT continues running until the update tool is
 ready. YZG then gives the tool exclusive access to the radio. After the update,
@@ -187,10 +205,10 @@ The [`zigbee_gateway` component reference](components/zigbee_gateway/README.md)
 documents the component parameters and every published entity for users
 building a different ESPHome configuration.
 
-The component reference also tracks
-[potential ESPHome 2026.10 improvements](components/zigbee_gateway/README.md#esphome-202610-improvement-backlog),
-including transport-aware discovery, UART buffer handling, and build/resource
-optimizations, with validation requirements and hardware limits.
+The same YAML works on the tested October, November, and December releases.
+The component checks the installed ESPHome APIs when validating the YAML and
+generating firmware. The [compatibility review](components/zigbee_gateway/README.md#esphome-202611-and-202612)
+lists the features enabled on each release.
 
 Serial logging must remain disabled in customized configurations:
 

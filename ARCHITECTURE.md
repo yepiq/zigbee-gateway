@@ -1125,7 +1125,7 @@ The UZG-01 profile currently supplies these resources and implementations:
 | --- | --- |
 | Host platform | ESP32 with ESP-IDF |
 | Network and sockets | ESPHome network and socket services over LAN8720 Ethernet |
-| HTTPS, TLS, JSON, and hashing | ESP-IDF HTTP client, certificate bundle, ArduinoJson, and mbedTLS SHA-256 |
+| HTTPS, TLS, JSON, and hashing | ESP-IDF HTTP client, certificate bundle, ArduinoJson, and streaming SHA-256 via Mbed TLS on ESP-IDF 5 or PSA Crypto on ESP-IDF 6 |
 | Persistent preferences | ESPHome preferences |
 | Firmware staging | 768 KiB `zigbee_fw` ESP32 partition |
 | Radio serial link | Owned UART using GPIO4 TX, GPIO36 RX, 115200 baud, and a 2048-byte RX buffer |

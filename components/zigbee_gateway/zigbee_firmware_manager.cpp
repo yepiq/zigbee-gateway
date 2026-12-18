@@ -108,10 +108,12 @@ void ZigbeeFirmwareManager::setup() {
 }
 
 void ZigbeeFirmwareManager::loop() {
+#ifndef USE_ZIGBEE_GATEWAY_ETHERNET_LISTENER
   if (this->fetch_requested_ && network::is_connected() &&
       !this->fetch_running_.load(std::memory_order_acquire) &&
       !this->fetch_done_.load(std::memory_order_acquire))
     this->on_network_connected();
+#endif
 
   if (this->fetch_done_.exchange(false, std::memory_order_acquire)) {
     this->handle_fetch_result_();
@@ -148,12 +150,15 @@ void ZigbeeFirmwareManager::loop() {
              this->flash_state_ == FlashState::WRITING ||
              this->flash_state_ == FlashState::VERIFYING) {
     this->update_radio_flash_status_();
-  } else if (this->flash_state_ == FlashState::RESTARTING &&
+  } else if ((this->flash_state_ == FlashState::RESTARTING ||
+              this->flash_state_ == FlashState::RECOVERING) &&
              this->gateway_ != nullptr &&
              !this->gateway_->local_firmware_update_active()) {
-    this->finish_firmware_update_();
+    if (this->flash_state_ == FlashState::RECOVERING)
+      this->end_firmware_update_(FlashState::FAILED);
+    else
+      this->finish_firmware_update_();
   }
-
 }
 
 bool ZigbeeFirmwareManager::can_proceed() {
@@ -352,6 +357,14 @@ void ZigbeeFirmwareManager::start_firmware_update() {
     return;
   }
 
+#ifdef USE_ZIGBEE_GATEWAY_OTA_LOCK
+  if (!this->update_lock_.try_acquire()) {
+    this->fail_firmware_update_("ESP32 OTA is active");
+    return;
+  }
+#endif
+  // Guard synchronous progress callbacks before the first worker starts.
+  this->flash_state_ = FlashState::CHECKING_FRESHNESS;
   this->flash_entry_ = *selected;
   this->flash_started_ms_ = millis();
   this->flash_image_size_ = 0;
@@ -648,7 +661,7 @@ esp_err_t ZigbeeFirmwareManager::firmware_http_event_handler_(esp_http_client_ev
              esp_err_to_name(write_error));
     return ESP_FAIL;
   }
-  if (mbedtls_sha256_update(&self->firmware_download_sha_context_, data, incoming) != 0) {
+  if (!self->firmware_download_sha_.update(data, incoming)) {
     self->firmware_download_result_.hash_failed = true;
     ESP_LOGE(TAG, "Could not update firmware SHA-256");
     return ESP_FAIL;
@@ -686,12 +699,10 @@ void ZigbeeFirmwareManager::firmware_download_task_() {
 
   this->firmware_download_phase_.store(DownloadPhase::DOWNLOADING,
                                        std::memory_order_release);
-  mbedtls_sha256_init(&this->firmware_download_sha_context_);
-  if (mbedtls_sha256_starts(&this->firmware_download_sha_context_, 0) != 0) {
+  if (!this->firmware_download_sha_.start()) {
     this->firmware_download_result_.hash_failed = true;
     this->firmware_download_result_.error = ESP_FAIL;
     this->firmware_download_result_.duration_ms = millis() - started;
-    mbedtls_sha256_free(&this->firmware_download_sha_context_);
     this->firmware_download_phase_.store(DownloadPhase::IDLE,
                                          std::memory_order_release);
     this->firmware_download_running_.store(false, std::memory_order_release);
@@ -727,12 +738,10 @@ void ZigbeeFirmwareManager::firmware_download_task_() {
   }
 
   if (!this->firmware_download_result_.hash_failed &&
-      mbedtls_sha256_finish(&this->firmware_download_sha_context_,
-                            this->firmware_download_result_.digest.data()) != 0) {
+      !this->firmware_download_sha_.finish(this->firmware_download_result_.digest)) {
     this->firmware_download_result_.hash_failed = true;
     this->firmware_download_result_.error = ESP_FAIL;
   }
-  mbedtls_sha256_free(&this->firmware_download_sha_context_);
   this->firmware_download_result_.duration_ms = millis() - started;
   this->firmware_download_phase_.store(DownloadPhase::IDLE, std::memory_order_release);
   this->firmware_download_running_.store(false, std::memory_order_release);
@@ -830,31 +839,21 @@ void ZigbeeFirmwareManager::use_staged_firmware_(const char *reason) {
 }
 
 void ZigbeeFirmwareManager::begin_staged_image_check_() {
-  mbedtls_sha256_init(&this->staged_image_sha_context_);
-  if (mbedtls_sha256_starts(&this->staged_image_sha_context_, 0) != 0) {
-    mbedtls_sha256_free(&this->staged_image_sha_context_);
+  if (!this->staged_image_sha_.start()) {
     this->fail_firmware_update_("Could not start staged image verification");
     return;
   }
-  this->staged_image_sha_active_ = true;
   this->staged_image_crc_ = 0xFFFFFFFFUL;
   this->begin_flash_stage_(FlashState::CHECKING_DOWNLOAD, "Verifying staged firmware");
 }
 
 void ZigbeeFirmwareManager::advance_staged_image_check_() {
-  if (!this->staged_image_sha_active_)
-    return;
-
   if (this->flash_work_offset_ >= this->flash_image_size_) {
     std::array<uint8_t, 32> readback_digest{};
-    if (mbedtls_sha256_finish(&this->staged_image_sha_context_, readback_digest.data()) != 0) {
-      mbedtls_sha256_free(&this->staged_image_sha_context_);
-      this->staged_image_sha_active_ = false;
+    if (!this->staged_image_sha_.finish(readback_digest)) {
       this->fail_firmware_update_("Could not finish staged image verification");
       return;
     }
-    mbedtls_sha256_free(&this->staged_image_sha_context_);
-    this->staged_image_sha_active_ = false;
     if (readback_digest != this->flash_image_digest_) {
       this->handle_staged_image_check_failure_("Staged firmware SHA-256 mismatch");
       return;
@@ -879,15 +878,11 @@ void ZigbeeFirmwareManager::advance_staged_image_check_() {
   const size_t length =
       std::min(STAGING_IO_BLOCK_SIZE, this->flash_image_size_ - this->flash_work_offset_);
   if (!this->read_staged_bytes_(this->flash_work_offset_, this->staging_scratch_, length)) {
-    mbedtls_sha256_free(&this->staged_image_sha_context_);
-    this->staged_image_sha_active_ = false;
+    this->staged_image_sha_.reset();
     this->handle_staged_image_check_failure_("Could not read staged firmware");
     return;
   }
-  if (mbedtls_sha256_update(&this->staged_image_sha_context_, this->staging_scratch_,
-                            length) != 0) {
-    mbedtls_sha256_free(&this->staged_image_sha_context_);
-    this->staged_image_sha_active_ = false;
+  if (!this->staged_image_sha_.update(this->staging_scratch_, length)) {
     this->fail_firmware_update_("Could not verify staged firmware");
     return;
   }
@@ -1387,15 +1382,9 @@ bool ZigbeeFirmwareManager::read_staged_bytes_(size_t offset, uint8_t *data, siz
 }
 
 bool ZigbeeFirmwareManager::flash_active_() const {
-  return this->flash_state_ == FlashState::CHECKING_FRESHNESS ||
-         this->flash_state_ == FlashState::PREPARING_DOWNLOAD ||
-         this->flash_state_ == FlashState::DOWNLOADING ||
-         this->flash_state_ == FlashState::CHECKING_DOWNLOAD ||
-         this->flash_state_ == FlashState::ENTERING_BSL ||
-         this->flash_state_ == FlashState::ERASING ||
-         this->flash_state_ == FlashState::WRITING ||
-         this->flash_state_ == FlashState::VERIFYING ||
-         this->flash_state_ == FlashState::RESTARTING;
+  return this->flash_state_ != FlashState::IDLE &&
+         this->flash_state_ != FlashState::COMPLETE &&
+         this->flash_state_ != FlashState::FAILED;
 }
 
 void ZigbeeFirmwareManager::publish_flash_progress_(uint8_t progress) {
@@ -1413,19 +1402,28 @@ void ZigbeeFirmwareManager::publish_flash_progress_(uint8_t progress) {
   }
 }
 
+void ZigbeeFirmwareManager::end_firmware_update_(FlashState state) {
+  this->flash_state_ = state;
+#ifdef USE_ZIGBEE_GATEWAY_OTA_LOCK
+  this->update_lock_.release();
+#endif
+}
+
 void ZigbeeFirmwareManager::fail_firmware_update_(const std::string &reason) {
-  if (this->staged_image_sha_active_) {
-    mbedtls_sha256_free(&this->staged_image_sha_context_);
-    this->staged_image_sha_active_ = false;
-  }
-  this->flash_state_ = FlashState::FAILED;
+  this->staged_image_sha_.reset();
+  // A failed radio worker can leave a RESET_N pulse and baud restoration
+  // outstanding. Keep both installers excluded until the UART is released.
+  if (this->gateway_ != nullptr && this->gateway_->local_firmware_update_active())
+    this->flash_state_ = FlashState::RECOVERING;
+  else
+    this->end_firmware_update_(FlashState::FAILED);
   if (this->flash_status_text_sensor_ != nullptr)
     this->flash_status_text_sensor_->publish_state(std::string("Failed: ") + reason);
   ESP_LOGE(TAG, "Zigbee firmware update failed: %s", reason.c_str());
 }
 
 void ZigbeeFirmwareManager::finish_firmware_update_() {
-  this->flash_state_ = FlashState::COMPLETE;
+  this->end_firmware_update_(FlashState::COMPLETE);
   this->publish_flash_progress_(100);
   if (this->flash_status_text_sensor_ != nullptr)
     this->flash_status_text_sensor_->publish_state("Complete");
